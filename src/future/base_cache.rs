@@ -652,6 +652,7 @@ where
 
         let mut op = op;
         let mut spin_loop_attempts = 0u8;
+        let mut ready_listener = None;
         loop {
             // Run the `Inner::do_run_pending_tasks` method if needed.
             BaseCache::<K, V, S>::apply_reads_writes_if_needed(inner, ch, ts, housekeeper).await;
@@ -670,7 +671,24 @@ where
 
             // We have got a `TrySendError::Full` above. Wait a moment and try again.
 
-            if spin_loop_attempts < 4 {
+            if let Some(listener) = ready_listener.take() {
+                // Yield the async runtime scheduler to other async tasks and wait
+                // for a channel ready event. This event will be sent when one of
+                // the following conditions is met:
+                //
+                // - The `Inner::do_run_pending_tasks` method has removed some ops
+                //   from the write op channel.
+                // - The `Housekeeper`'s `run_pending_tasks` or `
+                //   try_run_pending_tasks` methods has freed the lock on the
+                //   `current_task`.
+                //
+                // The listener was registered before the last attempt above, so
+                // an event sent after that attempt failed will not be missed.
+                listener.await;
+
+                // We are going to retry. Now the channel may have some space and/or
+                // one of us is allowed to run `do_run_pending_tasks` method.
+            } else if spin_loop_attempts < 4 {
                 spin_loop_attempts += 1;
                 // Wastes some CPU time with a hint to indicate to the CPU that we
                 // are spinning. Adjust the SPIN_COUNT because the `PAUSE`
@@ -683,20 +701,12 @@ where
             } else {
                 spin_loop_attempts = 0;
 
-                // Yield the async runtime scheduler to other async tasks and wait
-                // for a channel ready event. This event will be sent when one of the
-                // following conditions is met:
-                //
-                // - The `Inner::do_run_pending_tasks` method has removed some ops
-                //   from the write op channel.
-                // - The `Housekeeper`'s `run_pending_tasks` or `
-                //   try_run_pending_tasks` methods has freed the lock on the
-                //   `current_task`.
-                //
-                ch_ready_event.listen().await;
-
-                // We are going to retry. Now the channel may have some space and/or
-                // one of us is allowed to run `do_run_pending_tasks` method.
+                // Start listening for a channel ready event, then try once more
+                // before waiting for it. An event sent before we start listening
+                // does not wake us up, so we cannot wait right after the attempt
+                // above: maintenance may have drained the channel and sent the event
+                // in between, and then nothing would wake us up.
+                ready_listener = Some(ch_ready_event.listen());
             }
         }
     }
