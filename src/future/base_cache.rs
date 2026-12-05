@@ -665,6 +665,9 @@ where
                 Err(e @ TrySendError::Disconnected(_)) => return Err(e),
             }
 
+            #[cfg(test)]
+            inner.call_write_op_ch_full_hook();
+
             // We have got a `TrySendError::Full` above. Wait a moment and try again.
 
             if spin_loop_attempts < 4 {
@@ -1021,7 +1024,13 @@ pub(crate) struct Inner<K, V, S> {
     key_locks: Option<KeyLockMap<K, S>>,
     invalidator: Option<Invalidator<K, V, S>>,
     clock: Clock,
+    /// Called after `schedule_write_op` fails to send to the full write op channel.
+    #[cfg(test)]
+    write_op_ch_full_hook: std::sync::Mutex<Option<WriteOpChFullHook>>,
 }
+
+#[cfg(test)]
+pub(crate) type WriteOpChFullHook = Box<dyn Fn() + Send + Sync + 'static>;
 
 impl<K, V, S> Drop for Inner<K, V, S> {
     fn drop(&mut self) {
@@ -1215,6 +1224,8 @@ where
             key_locks,
             invalidator,
             clock,
+            #[cfg(test)]
+            write_op_ch_full_hook: Default::default(),
         }
     }
 
@@ -1511,6 +1522,18 @@ where
                 (c.entry_count as f64 * (c.weighted_size as f64 / max_cap as f64)) as u64
             };
             self.do_enable_frequency_sketch(cap).await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_write_op_ch_full_hook(&self, hook: Option<WriteOpChFullHook>) {
+        *self.write_op_ch_full_hook.lock().unwrap() = hook;
+    }
+
+    #[cfg(test)]
+    fn call_write_op_ch_full_hook(&self) {
+        if let Some(hook) = &*self.write_op_ch_full_hook.lock().unwrap() {
+            hook();
         }
     }
 
