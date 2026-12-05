@@ -5571,6 +5571,76 @@ mod tests {
         assert_eq!(cache.base.write_op_ch.len(), 0);
     }
 
+    // A write that finds the write op channel full waits on
+    // `write_op_ch_ready_event`, which is notified when a maintenance run ends.
+    // This test lets a maintenance run end right after each failed `try_send` of a
+    // blocked write in turn, and checks that the write is never left waiting.
+    #[tokio::test]
+    async fn write_op_ch_ready_notification_is_not_lost() {
+        use crate::common::concurrent::constants::WRITE_LOG_CH_SIZE;
+        use futures_util::future::poll_immediate;
+        use std::sync::atomic::AtomicUsize;
+
+        // Returns a cache whose write op channel is full and is not drained by
+        // the cache's own calls.
+        async fn cache_with_full_write_op_ch() -> Cache<u32, u32> {
+            let mut cache = Cache::builder().build();
+            cache.reconfigure_for_testing().await;
+            for i in 0..WRITE_LOG_CH_SIZE as u32 {
+                cache.insert(i, i).await;
+            }
+            assert_eq!(cache.base.write_op_ch.len(), WRITE_LOG_CH_SIZE);
+            cache
+        }
+
+        // Count the failed `try_send`s that a write makes before it waits.
+        let cache = cache_with_full_write_op_ch().await;
+        let failed_sends = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&failed_sends);
+        cache
+            .base
+            .inner
+            .set_write_op_ch_full_hook(Some(Box::new(move || {
+                counter.fetch_add(1, Ordering::AcqRel);
+            })));
+        assert!(poll_immediate(cache.insert(u32::MAX, 0)).await.is_none());
+        let failed_sends = failed_sends.load(Ordering::Acquire);
+        assert!(failed_sends > 0);
+
+        for run_at in 1..=failed_sends {
+            let cache = cache_with_full_write_op_ch().await;
+            let calls = AtomicUsize::new(0);
+            let maintainer = cache.clone();
+            cache
+                .base
+                .inner
+                .set_write_op_ch_full_hook(Some(Box::new(move || {
+                    if calls.fetch_add(1, Ordering::AcqRel) + 1 != run_at {
+                        return;
+                    }
+                    // Run maintenance to completion on another thread, as another
+                    // task would. It drains the channel and notifies the event.
+                    std::thread::scope(|s| {
+                        s.spawn(|| {
+                            tokio::runtime::Builder::new_current_thread()
+                                .build()
+                                .unwrap()
+                                .block_on(maintainer.run_pending_tasks());
+                        });
+                    });
+                })));
+
+            let completed = poll_immediate(cache.insert(u32::MAX, 0)).await.is_some();
+            // Drop the hook, which holds a clone of the cache.
+            cache.base.inner.set_write_op_ch_full_hook(None);
+            assert!(
+                completed,
+                "the write was left waiting after maintenance ended at failed \
+                 try_send {run_at} of {failed_sends}"
+            );
+        }
+    }
+
     // This test ensures that the `contains_key`, `get` and `invalidate` can use
     // borrowed form `&[u8]` for key with type `Vec<u8>`.
     // https://github.com/moka-rs/moka/issues/166
