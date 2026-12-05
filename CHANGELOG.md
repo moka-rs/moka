@@ -9,6 +9,19 @@
 > maintainers questions on the [Moka GitHub repository][gh-repo], but asking the
 > chatbot is often faster and more convenient.
 
+## Unreleased
+
+### Fixed
+
+- Fixed a bug where a write to `future::Cache` could wait indefinitely after the
+  internal write operation channel filled up ([#622][gh-pull-0622], reported in
+  [#621][gh-issue-0621]):
+    - The write started listening for the "channel ready" notification only after
+      its last failed attempt to send, so a notification sent by a maintenance run
+      in between was lost. The write then waited until a later cache call ran
+      maintenance again, or forever if no further call came.
+    - This bug was introduced in v0.12.6 and affected only `future::Cache`.
+
 ## Version 0.12.16
 
 ### Fixed
@@ -1164,6 +1177,7 @@ The minimum supported Rust version (MSRV) is now 1.51.0 (Mar 25, 2021).
 [gh-xuehaonan27]: https://github.com/xuehaonan27
 [gh-zonyitoo]: https://github.com/zonyitoo
 
+[gh-issue-0621]: https://github.com/moka-rs/moka/issues/621/
 [gh-issue-0590]: https://github.com/moka-rs/moka/issues/590/
 [gh-issue-0580]: https://github.com/moka-rs/moka/issues/580/
 [gh-issue-0575]: https://github.com/moka-rs/moka/issues/575/
@@ -1194,6 +1208,7 @@ The minimum supported Rust version (MSRV) is now 1.51.0 (Mar 25, 2021).
 [gh-issue-0034]: https://github.com/moka-rs/moka/issues/34/
 [gh-issue-0031]: https://github.com/moka-rs/moka/issues/31/
 
+[gh-pull-0622]: https://github.com/moka-rs/moka/pull/622/
 [gh-pull-0603]: https://github.com/moka-rs/moka/pull/603/
 [gh-pull-0602]: https://github.com/moka-rs/moka/pull/602/
 [gh-pull-0592]: https://github.com/moka-rs/moka/pull/592/
