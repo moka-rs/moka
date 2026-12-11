@@ -574,8 +574,37 @@ pub(crate) struct RelocatedError;
 
 pub(crate) enum InsertOrModifyState<K, V, F: FnOnce() -> V> {
     New(K, F),
-    AttemptedInsertion(Owned<Bucket<K, V>>),
-    AttemptedModification(Owned<Bucket<K, V>>, ValueOrFunction<V, F>),
+    AttemptedInsertion(AttemptedBucket<K, V>),
+    AttemptedModification(AttemptedBucket<K, V>, ValueOrFunction<V, F>),
+}
+
+pub(crate) struct AttemptedBucket<K, V>(Owned<Bucket<K, V>>);
+
+impl<K, V> AttemptedBucket<K, V> {
+    fn into_owned(self) -> Owned<Bucket<K, V>> {
+        let this = mem::ManuallyDrop::new(self);
+        unsafe { ptr::read(&this.0) }
+    }
+}
+
+impl<K, V> std::ops::Deref for AttemptedBucket<K, V> {
+    type Target = Bucket<K, V>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<K, V> std::ops::DerefMut for AttemptedBucket<K, V> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<K, V> Drop for AttemptedBucket<K, V> {
+    fn drop(&mut self) {
+        unsafe { ptr::drop_in_place(self.0.maybe_value.as_mut_ptr()) };
+    }
 }
 
 impl<K, V, F: FnOnce() -> V> InsertOrModifyState<K, V, F> {
@@ -584,9 +613,9 @@ impl<K, V, F: FnOnce() -> V> InsertOrModifyState<K, V, F> {
         value_or_function: Option<ValueOrFunction<V, F>>,
     ) -> Self {
         if let Some(value_or_function) = value_or_function {
-            Self::AttemptedModification(bucket, value_or_function)
+            Self::AttemptedModification(AttemptedBucket(bucket), value_or_function)
         } else {
-            Self::AttemptedInsertion(bucket)
+            Self::AttemptedInsertion(AttemptedBucket(bucket))
         }
     }
 
@@ -601,7 +630,7 @@ impl<K, V, F: FnOnce() -> V> InsertOrModifyState<K, V, F> {
     fn into_insert_bucket(self) -> Owned<Bucket<K, V>> {
         match self {
             InsertOrModifyState::New(k, f) => Owned::new(Bucket::new(k, f())),
-            InsertOrModifyState::AttemptedInsertion(b) => b,
+            InsertOrModifyState::AttemptedInsertion(b) => b.into_owned(),
             InsertOrModifyState::AttemptedModification(mut b, v_or_f) => {
                 unsafe {
                     mem::drop(
@@ -610,7 +639,7 @@ impl<K, V, F: FnOnce() -> V> InsertOrModifyState<K, V, F> {
                     );
                 };
 
-                b
+                b.into_owned()
             }
         }
     }
@@ -626,7 +655,7 @@ impl<K, V, F: FnOnce() -> V> InsertOrModifyState<K, V, F> {
                     mem::replace(&mut b.maybe_value, MaybeUninit::new(value)).assume_init()
                 };
 
-                (b, ValueOrFunction::Value(insert_value))
+                (b.into_owned(), ValueOrFunction::Value(insert_value))
             }
             InsertOrModifyState::AttemptedModification(mut b, v_or_f) => {
                 unsafe {
@@ -635,7 +664,7 @@ impl<K, V, F: FnOnce() -> V> InsertOrModifyState<K, V, F> {
                     );
                 }
 
-                (b, v_or_f)
+                (b.into_owned(), v_or_f)
             }
         }
     }
@@ -782,7 +811,47 @@ mod tests {
         InsertOrModifyState, InsertionResult, RelocatedError,
     };
     use crossbeam_epoch::{Guard, Shared};
-    use std::{collections::hash_map::RandomState, sync::atomic::Ordering};
+    use std::{
+        collections::hash_map::RandomState,
+        sync::{atomic::Ordering, Arc},
+    };
+
+    #[test]
+    fn insert_if_not_present_drops_losing_value() {
+        let buckets = BucketArray::with_length(0, 16);
+        let guard = unsafe { crossbeam_epoch::unprotected() };
+        let key = "foo";
+        let hash = hash(&RandomState::new(), key);
+        let winner = Arc::new(1);
+        let loser = Arc::new(2);
+
+        let result = insert(&buckets, guard, key, hash, || {
+            // Fill the slot after the outer insert probes it but before its CAS.
+            assert!(matches!(
+                insert(&buckets, guard, key, hash, || Arc::clone(&winner)),
+                Ok(InsertionResult::Inserted)
+            ));
+            Arc::clone(&loser)
+        });
+
+        let removed = buckets
+            .remove_if(guard, hash, |&k| k == key, |_, _| true)
+            .ok()
+            .unwrap();
+        assert!(
+            matches!(result, Ok(InsertionResult::AlreadyPresent(ptr)) if ptr.with_tag(0) == removed.with_tag(0))
+        );
+        assert!(is_tombstone(removed));
+        unsafe { defer_destroy_tombstone(guard, removed) };
+        for bucket in buckets.buckets.iter() {
+            let ptr = bucket.swap(Shared::null(), Ordering::Relaxed, guard);
+            if !ptr.is_null() {
+                unsafe { defer_destroy_bucket(guard, ptr) };
+            }
+        }
+
+        assert_eq!(Arc::strong_count(&loser), 1);
+    }
 
     #[test]
     fn get_insert_remove() {
