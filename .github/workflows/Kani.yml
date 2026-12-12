@@ -32,7 +32,11 @@ jobs:
   run-kani:
     needs: pre_job
     if: needs.pre_job.outputs.should_skip != 'true'
-    runs-on: ubuntu-latest
+    # Use `ubuntu-24.04` instead of `ubuntu-latest`. `ubuntu-latest` is now Ubuntu
+    # 26.04, which has GCC 15. GCC 15 defaults to C23, so its `stddef.h` declares
+    # `typedef __typeof__(nullptr) nullptr_t;`. `goto-cc` in Kani v0.54.0 cannot
+    # parse it and fails with "error: failed to find symbol 'nullptr'".
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout Moka
         uses: actions/checkout@v4
