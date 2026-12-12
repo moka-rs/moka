@@ -62,15 +62,6 @@ jobs:
         env:
           MIRIFLAGS: '-Zmiri-tree-borrows'
 
-      # Ignore memory leaks here because crossbeam-epoch does not guarantee that
-      # all memory is reclaimed on the test exit. Note that we do not run stacked
-      # borrows tests on these black-box tests because crossbeam-epoch will not
-      # work with stacked borrows.
-      - name: Run Miri test on timer wheel black-box tests using tree borrows
-        run: cargo miri test test_timer_wheel_panic --features sync
-        env:
-          MIRIFLAGS: '-Zmiri-tree-borrows -Zmiri-ignore-leaks'
-
       - name: Run Miri test on arc module using stacked borrows
         run: cargo miri test arc --lib --features 'sync, future'
 
@@ -79,3 +70,26 @@ jobs:
 
       - name: Run Miri test on timer_wheel module using stacked borrows
         run: cargo miri test timer_wheel --lib --features 'sync, future'
+
+      # NOTE: Keep the steps below at the end of this job, because the first one
+      # modifies `Cargo.toml`.
+      #
+      # `parking_lot_core` v0.9.x passes `&AtomicI32` as a variadic argument to
+      # `libc::syscall(SYS_futex, ...)`. Miri in the nightly toolchains since 2026-09
+      # reports it as Undefined Behavior ("incorrect c-variadic argument type
+      # ... expected argument #2 to have type `*mut u32`"), which makes any test
+      # with a contended `parking_lot` lock fail. `parking_lot_core` v0.10.0
+      # (`parking_lot` v0.13) casts the argument to `*mut u32`, but it requires
+      # Rust 1.95, so we cannot raise the version in `Cargo.toml` (our MSRV is
+      # 1.71.1). Upgrade it only for the black-box tests below.
+      - name: Upgrade parking_lot to v0.13 (for the black-box tests only)
+        run: cargo add parking_lot@0.13
+
+      # Ignore memory leaks here because crossbeam-epoch does not guarantee that
+      # all memory is reclaimed on the test exit. Note that we do not run stacked
+      # borrows tests on these black-box tests because crossbeam-epoch will not
+      # work with stacked borrows.
+      - name: Run Miri test on timer wheel black-box tests using tree borrows
+        run: cargo miri test test_timer_wheel_panic --features sync
+        env:
+          MIRIFLAGS: '-Zmiri-tree-borrows -Zmiri-ignore-leaks'

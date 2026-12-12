@@ -32,3 +32,9 @@ cargo update -p trybuild --precise 1.0.105
 cargo update -p url --precise 2.5.2
 # `indexmap` v2.13.0+ is edition 2024. Pin to the last edition-2021 release.
 cargo update -p indexmap --precise 2.11.4
+# `encoding_rs` v0.8.40+ is edition 2024. Pin to the last edition-2018 release.
+# (It is a dependency of `reqwest`.)
+cargo update -p encoding_rs --precise 0.8.35
+# `ahash` v0.8.13+ depends on `getrandom` v0.4, which is edition 2024. Pin to the
+# last release that depends on `getrandom` v0.3.
+cargo update -p ahash --precise 0.8.12
