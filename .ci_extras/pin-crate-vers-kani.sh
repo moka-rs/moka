@@ -16,6 +16,11 @@ set -eux
 cargo remove --dev reqwest
 cargo add --dev reqwest@0.11.11 --no-default-features --features rustls-tls
 
+# Require `parking_lot` v0.12.x. This is a no-op while `Cargo.toml` has
+# `parking_lot = "0.12"`. If `Cargo.toml` allows v0.13 (e.g. `">=0.12, <0.14"`),
+# Cargo selects v0.13, which is edition 2024.
+cargo add parking_lot@0.12
+
 # Pin some dependencies to specific versions for the nightly toolchain
 # used by Kani verifier.
 cargo update -p async-lock --precise 3.4.1

@@ -6,6 +6,14 @@ set -eux
 cargo remove --dev reqwest
 cargo add --dev reqwest@0.11.11 --no-default-features --features rustls-tls
 
+# Require `parking_lot` v0.12.x. This is a no-op while `Cargo.toml` has
+# `parking_lot = "0.12"`. If `Cargo.toml` allows v0.13 (e.g. `">=0.12, <0.14"`),
+# Cargo selects v0.13, which requires Rust 1.95 and is edition 2024. In addition,
+# `tokio` still depends on v0.12, so two versions get into the dependency tree and
+# the `parking_lot` pin below fails with "There are multiple `parking_lot`
+# packages in your project".
+cargo add parking_lot@0.12
+
 # Pin some dependencies to specific versions for the MSRV.
 cargo update -p url --precise 2.5.2
 cargo update -p actix-rt --precise 2.10.0
