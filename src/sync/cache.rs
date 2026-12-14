@@ -5394,4 +5394,28 @@ mod tests {
         let value = cache.optionally_get_with("key", next_value);
         assert_ne!(value, Some(2), "Access at 12.01s should not still be 2");
     }
+
+    #[test]
+    fn evict_entry_after_entry_gen_wraparound() {
+        let cache = Cache::builder()
+            .max_capacity(2)
+            .eviction_policy(crate::policy::EvictionPolicy::lru())
+            .build();
+
+        // Update key 1 enough times to wrap its u16 entry_gen from u16::MAX to 0.
+        for i in 0..=u32::from(u16::MAX) {
+            cache.insert(1u32, i);
+        }
+        cache.run_pending_tasks();
+
+        // Inserting two newer keys must evict the least-recently-used key 1.
+        cache.insert(2u32, 2);
+        cache.insert(3u32, 3);
+        cache.run_pending_tasks();
+
+        assert_eq!(cache.entry_count(), 2);
+        assert_eq!(cache.get(&1), None);
+        assert_eq!(cache.get(&2), Some(2));
+        assert_eq!(cache.get(&3), Some(3));
+    }
 }

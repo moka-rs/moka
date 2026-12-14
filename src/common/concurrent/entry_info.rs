@@ -204,13 +204,15 @@ impl<K> EntryInfo<K> {
     pub(crate) fn set_policy_gen(&self, value: u16) {
         let g = &self.policy_gen;
         loop {
+            // Load `policy_gen` before `entry_gen` so `entry` is at least as
+            // recent as `current` and `remaining` cannot wrap backward. Advance
+            // only when `value` lies in `(current, entry]` mod 2^16.
             let current = g.load(Ordering::Acquire);
+            let entry = self.entry_gen.load(Ordering::Acquire);
 
-            // Do not set the given value if it is smaller than the current value of
-            // `policy_gen`. Note that the current value may have been wrapped
-            // around. If the value is much larger than the current value, it is
-            // likely that the value of `policy_gen` has been wrapped around.
-            if current >= value || value.wrapping_sub(current) > u16::MAX / 2 {
+            let step = value.wrapping_sub(current);
+            let remaining = entry.wrapping_sub(current);
+            if step == 0 || step > remaining {
                 break;
             }
 
@@ -367,5 +369,56 @@ mod tests {
         info.retire();
         // Second retire violates the exclusive-call invariant; debug-asserted.
         info.retire();
+    }
+
+    #[test]
+    fn set_policy_gen_advances_across_u16_wraparound_and_rejects_stale() {
+        use std::sync::atomic::Ordering;
+
+        // (initial policy_gen, entry_gen, incoming value, expected policy_gen)
+        let cases = [
+            // Normal advancement, equal no-op, and stale generation 0 arriving late.
+            (0, 1, 1, 1),
+            (1, 1, 1, 1),
+            (1, 1, 0, 1),
+            // Out-of-order updates within `(policy_gen, entry_gen]`, stale behind,
+            // and out-of-window values ahead of `entry_gen`.
+            (5, 10, 9, 9),
+            (9, 10, 7, 9),
+            (9, 10, 10, 10),
+            (10, 10, 11, 10),
+            // Delayed write (gen 2) arriving after counters reached 32,771 must
+            // keep a clean entry clean and remain rejected while another write is pending.
+            (32_771, 32_771, 2, 32_771),
+            (32_771, 32_772, 2, 32_771),
+            // Wrapped interval crossing `u16::MAX -> 0`: reject stale `u16::MAX - 1`,
+            // accept `0` both at and before `entry_gen`, and reject pre-wrap `u16::MAX` past `0`.
+            (u16::MAX, 0, u16::MAX - 1, u16::MAX),
+            (u16::MAX, 0, 0, 0),
+            (u16::MAX, 1, 0, 0),
+            (0, 1, u16::MAX, 0),
+            // Large modular intervals: 32,768-step wrapped advance skipping 0,
+            // pre-wrap write while `entry_gen` is past 0, and max valid distance (u16::MAX).
+            (32_769, 1, 1, 1),
+            (32_766, 0, u16::MAX, u16::MAX),
+            (1, 0, 0, 0),
+        ];
+
+        for (policy, entry, value, expected) in cases {
+            let info = make_entry_info();
+            info.policy_gen.store(policy, Ordering::Release);
+            info.entry_gen.store(entry, Ordering::Release);
+            info.set_policy_gen(value);
+            assert_eq!(
+                info.policy_gen.load(Ordering::Acquire),
+                expected,
+                "policy={policy}, entry={entry}, value={value}"
+            );
+            assert_eq!(
+                info.is_dirty(),
+                expected != entry,
+                "policy={policy}, entry={entry}, value={value}"
+            );
+        }
     }
 }
