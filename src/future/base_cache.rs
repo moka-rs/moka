@@ -576,17 +576,34 @@ where
         if let (Some(expiry), WriteOp::Upsert { value_entry, .. }) =
             (&self.inner.expiration_policy.expiry(), &upd_op)
         {
-            // Check if the old entry was expired by per-entry TTL.
-            // If so, this is semantically a "create" (re-inserting after expiration),
-            // not an "update".
-            let old_expired_by_per_entry_ttl = old_info
-                .entry
-                .entry_info()
-                .expiration_state()
-                .0
-                .is_some_and(|exp_time| exp_time <= ts);
+            // Check if the old entry was already gone from the caller's
+            // point of view: expired by its per-entry TTL, by the cache's
+            // time-to-live or time-to-idle, or invalidated by
+            // `invalidate_all`. `get` treats such an entry as absent, so
+            // replacing it is semantically a "create", not an "update", and
+            // the replacement must not keep the old per-entry deadline.
+            // Use the timestamps preserved in `old_info`, as the shared
+            // `EntryInfo` already carries this write's timestamps.
+            let valid_after = self.inner.valid_after();
+            let old_entry_absent = is_expired_by_per_entry_ttl(old_info.entry.entry_info(), ts)
+                || old_info.last_modified.is_some_and(|last_modified| {
+                    is_invalid_entry(&valid_after, last_modified)
+                        || is_expired_by_ttl(
+                            &self.inner.expiration_policy.time_to_live(),
+                            last_modified,
+                            ts,
+                        )
+                })
+                || old_info.last_accessed.is_some_and(|last_accessed| {
+                    is_invalid_entry(&valid_after, last_accessed)
+                        || is_expired_by_tti(
+                            &self.inner.expiration_policy.time_to_idle(),
+                            last_accessed,
+                            ts,
+                        )
+                });
 
-            if old_expired_by_per_entry_ttl {
+            if old_entry_absent {
                 Self::expire_after_create(expiry, &key, value_entry, ts, self.inner.clock());
             } else {
                 Self::expire_after_read_or_update(

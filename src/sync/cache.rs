@@ -3103,6 +3103,82 @@ mod tests {
         );
     }
 
+    // https://github.com/moka-rs/moka/issues/623
+    //
+    // Replacing an entry that already expired by time-to-live or
+    // time-to-idle, or was invalidated by `invalidate_all`, before
+    // maintenance removes it is a create: the replacement gets the
+    // `expire_after_create` deadline, not the old entry's deadline
+    // preserved by the default `expire_after_update`.
+    #[test]
+    fn test_replacing_expired_or_invalidated_entry_uses_expire_after_create() {
+        struct ValueExpiry;
+
+        impl crate::Expiry<String, (String, u64)> for ValueExpiry {
+            fn expire_after_create(
+                &self,
+                _key: &String,
+                value: &(String, u64),
+                _current_time: StdInstant,
+            ) -> Option<Duration> {
+                Some(Duration::from_secs(value.1))
+            }
+            // expire_after_read and expire_after_update use the defaults,
+            // which preserve the current deadline.
+        }
+
+        // Expired by time-to-idle, then by time-to-live.
+        for use_time_to_live in [false, true] {
+            let (clock, mock) = Clock::mock();
+            let builder = Cache::builder().max_capacity(100);
+            let builder = if use_time_to_live {
+                builder.time_to_live(Duration::from_secs(10))
+            } else {
+                builder.time_to_idle(Duration::from_secs(10))
+            };
+            let mut cache: Cache<String, (String, u64)> =
+                builder.expire_after(ValueExpiry).clock(clock).build();
+            cache.reconfigure_for_testing();
+
+            cache.insert("a".to_string(), ("alice".to_string(), 100));
+            cache.run_pending_tasks();
+
+            // The old entry expires, but maintenance has not removed it.
+            mock.increment(Duration::from_secs(11));
+            assert_eq!(cache.get("a"), None);
+
+            // expire_after_create gives the replacement one second.
+            cache.insert("a".to_string(), ("anne".to_string(), 1));
+            cache.run_pending_tasks();
+            assert_eq!(cache.get("a"), Some(("anne".to_string(), 1)));
+
+            mock.increment(Duration::from_secs(2));
+            assert_eq!(cache.get("a"), None);
+        }
+
+        // Invalidated by invalidate_all.
+        let (clock, mock) = Clock::mock();
+        let mut cache: Cache<String, (String, u64)> = Cache::builder()
+            .max_capacity(100)
+            .expire_after(ValueExpiry)
+            .clock(clock)
+            .build();
+        cache.reconfigure_for_testing();
+
+        cache.insert("a".to_string(), ("alice".to_string(), 100));
+        cache.run_pending_tasks();
+        mock.increment(Duration::from_secs(1));
+        cache.invalidate_all();
+        assert_eq!(cache.get("a"), None);
+
+        cache.insert("a".to_string(), ("anne".to_string(), 1));
+        cache.run_pending_tasks();
+        assert_eq!(cache.get("a"), Some(("anne".to_string(), 1)));
+
+        mock.increment(Duration::from_secs(2));
+        assert_eq!(cache.get("a"), None);
+    }
+
     // https://github.com/moka-rs/moka/issues/345
     #[test]
     fn test_race_between_updating_entry_and_processing_its_write_ops() {
