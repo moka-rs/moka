@@ -380,6 +380,21 @@ where
     }
 
     #[inline]
+    pub(crate) fn entry_is_expired(
+        &self,
+        key: &Arc<K>,
+        entry: &MiniArc<ValueEntry<K, V>>,
+        now: Instant,
+    ) -> bool {
+        let i = &self.inner;
+        let (ttl, tti, va) = (&i.time_to_live(), &i.time_to_idle(), &i.valid_after());
+        is_expired_by_per_entry_ttl(entry.entry_info(), now)
+            || is_expired_entry_wo(ttl, va, entry, now)
+            || is_expired_entry_ao(tti, va, entry, now)
+            || i.is_invalidated_entry(key, entry)
+    }
+
+    #[inline]
     pub(crate) async fn apply_reads_writes_if_needed(
         inner: &Arc<Inner<K, V, S>>,
         ch: &Sender<WriteOp<K, V>>,
