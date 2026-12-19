@@ -1961,7 +1961,8 @@ where
             Some(kv) => {
                 let now = self.base.current_time();
 
-                let maybe_v = if need_value {
+                let maybe_v = if need_value && !self.base.entry_is_expired(&kv.key, &kv.entry, now)
+                {
                     Some(kv.entry.value.clone())
                 } else {
                     None
