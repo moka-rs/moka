@@ -293,3 +293,45 @@ Note that cache read methods such as the `get`, `get_with` and `contains_key` ne
 return expired entries although they are not removed immediately from the cache when
 they expire. You will not need to call `run_pending_tasks` method to remove expired
 entries unless you want to remove them immediately (e.g. to free some resources).
+
+If you want the maintenance tasks to be executed periodically (e.g. to deliver
+eviction notifications as soon as entries expire), you can spawn a thread or task
+that calls `run_pending_tasks` at a regular interval.
+
+**sync::Cache**
+
+```rust
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+let cache = Arc::new(moka::sync::Cache::new(100));
+
+// Spawn an OS thread to run pending tasks periodically.
+let cache_clone = Arc::clone(&cache);
+thread::spawn(move || {
+    loop {
+        thread::sleep(Duration::from_millis(100));
+        cache_clone.run_pending_tasks();
+    }
+});
+```
+
+**future::Cache (Tokio)**
+
+```rust
+use std::sync::Arc;
+use std::time::Duration;
+
+let cache = Arc::new(moka::future::Cache::new(100));
+
+// Spawn a Tokio task to run pending tasks periodically.
+let cache_clone = Arc::clone(&cache);
+tokio::spawn(async move {
+    let mut interval = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        interval.tick().await;
+        cache_clone.run_pending_tasks().await;
+    }
+});
+```
