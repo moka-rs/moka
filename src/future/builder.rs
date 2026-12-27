@@ -286,6 +286,11 @@ impl<K, V, C> CacheBuilder<K, V, C> {
     ///
     /// See [this example][example] for a usage of eviction listener.
     ///
+    /// The removal cause describes the value passed to the listener. For example,
+    /// if you insert a new value for a key whose previous value has expired, the
+    /// listener receives the old value with `RemovalCause::Expired`. The new value
+    /// may already be visible to readers when the listener runs.
+    ///
     /// # Sync or Async Eviction Listener
     ///
     /// The closure can be either synchronous or asynchronous, and `CacheBuilder`
@@ -326,6 +331,11 @@ impl<K, V, C> CacheBuilder<K, V, C> {
     /// return a [`ListenerFuture`][listener-future].
     ///
     /// See [this example][example] for a usage of asynchronous eviction listener.
+    ///
+    /// The removal cause describes the value passed to the listener. For example,
+    /// if you insert a new value for a key whose previous value has expired, the
+    /// listener receives the old value with `RemovalCause::Expired`. The new value
+    /// may already be visible to readers when the listener runs.
     ///
     /// # Sync or Async Eviction Listener
     ///

@@ -427,6 +427,11 @@ impl<K, V, C> CacheBuilder<K, V, C> {
     /// The closure should take `Arc<K>`, `V` and [`RemovalCause`][removal-cause] as
     /// the arguments.
     ///
+    /// The removal cause describes the value passed to the listener. For example,
+    /// if you insert a new value for a key whose previous value has expired, the
+    /// listener receives the old value with `RemovalCause::Expired`. The new value
+    /// may already be visible to readers when the listener runs.
+    ///
     /// # Panics
     ///
     /// It is very important to make the listener closure not to panic. Otherwise,
