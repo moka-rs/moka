@@ -174,7 +174,7 @@ impl FrequencySketch {
             count += (*entry & ONE_MASK).count_ones();
             *entry = (*entry >> 1) & RESET_MASK;
         }
-        self.size = (self.size >> 1) - (count >> 2);
+        self.size = (self.size - (count >> 2)) >> 1;
     }
 
     /// Returns the table index for the counter at the specified depth.
@@ -288,6 +288,20 @@ mod tests {
     }
 
     // This test was ported from Caffeine.
+    #[test]
+    fn reset_subtracts_odd_counters_before_halving() {
+        let mut sketch = FrequencySketch::default();
+        sketch.ensure_capacity(129);
+        sketch.table.fill(super::ONE_MASK);
+        sketch.size = 1290;
+
+        sketch.reset();
+
+        // Every counter was odd, so reset subtracts 4096 / 4 from the
+        // sample size before halving it.
+        assert_eq!(sketch.size, (1290 - 4096 / 4) / 2);
+    }
+
     #[test]
     fn heavy_hitters() {
         let mut sketch = FrequencySketch::default();
