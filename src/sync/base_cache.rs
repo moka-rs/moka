@@ -946,7 +946,9 @@ impl<K, V, S> Inner<K, V, S> {
 
     #[inline]
     fn current_time(&self) -> Instant {
-        self.clock.now()
+        let now = self.clock.now();
+        self.valid_after()
+            .map_or(now, |valid_after| now.max(valid_after))
     }
 
     fn clock(&self) -> &Clock {
@@ -985,7 +987,12 @@ impl<K, V, S> Inner<K, V, S> {
 
     #[inline]
     fn set_valid_after(&self, timestamp: Instant) {
-        self.valid_after.set_instant(timestamp);
+        // Keep the invalidation boundary strictly after entries stamped at the
+        // same clock instant. `current_time` floors subsequent timestamps to
+        // this boundary so an entry inserted immediately after `invalidate_all`
+        // remains valid even when the clock has not advanced.
+        self.valid_after
+            .set_max_instant(timestamp.saturating_add(Duration::from_nanos(1)));
     }
 
     #[inline]

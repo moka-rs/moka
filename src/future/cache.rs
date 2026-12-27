@@ -2642,6 +2642,21 @@ mod tests {
         verify_notification_vec(&cache, actual, &expected).await;
     }
 
+    #[tokio::test]
+    async fn invalidate_all_at_same_instant() {
+        let (clock, _mock) = Clock::mock();
+        let mut cache = Cache::builder().max_capacity(100).clock(clock).build();
+        cache.reconfigure_for_testing().await;
+        let cache = cache;
+
+        cache.insert("before", "old").await;
+        cache.invalidate_all();
+        assert_eq!(cache.get(&"before").await, None);
+
+        cache.insert("after", "new").await;
+        assert_eq!(cache.get(&"after").await, Some("new"));
+    }
+
     // This test is for https://github.com/moka-rs/moka/issues/155
     #[tokio::test]
     async fn invalidate_all_without_running_pending_tasks() {

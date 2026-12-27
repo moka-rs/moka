@@ -54,4 +54,28 @@ impl AtomicInstant {
 
         self.instant.store(instant.as_nanos(), Ordering::Release);
     }
+
+    /// Sets the `Instant` unless a later one has already been stored.
+    pub(crate) fn set_max_instant(&self, instant: Instant) {
+        // Ensure the `Instant` is not `u64::MAX`, which means unset.
+        debug_assert!(instant.as_nanos() != u64::MAX);
+
+        let new = instant.as_nanos();
+        let mut current = self.instant.load(Ordering::Acquire);
+        loop {
+            if current != u64::MAX && current >= new {
+                return;
+            }
+
+            match self.instant.compare_exchange_weak(
+                current,
+                new,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
 }

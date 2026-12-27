@@ -2302,6 +2302,21 @@ mod tests {
     }
 
     #[test]
+    fn invalidate_all_at_same_instant() {
+        let (clock, _mock) = Clock::mock();
+        let mut cache = Cache::builder().max_capacity(100).clock(clock).build();
+        cache.reconfigure_for_testing();
+        let cache = cache;
+
+        cache.insert("before", "old");
+        cache.invalidate_all();
+        assert_eq!(cache.get(&"before"), None);
+
+        cache.insert("after", "new");
+        assert_eq!(cache.get(&"after"), Some("new"));
+    }
+
+    #[test]
     fn invalidate_entries_if() -> Result<(), Box<dyn std::error::Error>> {
         use std::collections::HashSet;
 
