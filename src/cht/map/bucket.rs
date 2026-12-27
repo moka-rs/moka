@@ -574,8 +574,27 @@ pub(crate) struct RelocatedError;
 
 pub(crate) enum InsertOrModifyState<K, V, F: FnOnce() -> V> {
     New(K, F),
-    AttemptedInsertion(Owned<Bucket<K, V>>),
-    AttemptedModification(Owned<Bucket<K, V>>, ValueOrFunction<V, F>),
+    AttemptedInsertion(AttemptedBucket<K, V>),
+    AttemptedModification(AttemptedBucket<K, V>, ValueOrFunction<V, F>),
+}
+
+pub(crate) struct AttemptedBucket<K, V>(Owned<Bucket<K, V>>);
+
+impl<K, V> Drop for AttemptedBucket<K, V> {
+    fn drop(&mut self) {
+        unsafe { ptr::drop_in_place(self.0.maybe_value.as_mut_ptr()) };
+    }
+}
+
+impl<K, V> AttemptedBucket<K, V> {
+    fn new(bucket: Owned<Bucket<K, V>>) -> Self {
+        Self(bucket)
+    }
+
+    fn into_owned(self) -> Owned<Bucket<K, V>> {
+        let bucket = mem::ManuallyDrop::new(self);
+        unsafe { ptr::read(&bucket.0) }
+    }
 }
 
 impl<K, V, F: FnOnce() -> V> InsertOrModifyState<K, V, F> {
@@ -584,9 +603,9 @@ impl<K, V, F: FnOnce() -> V> InsertOrModifyState<K, V, F> {
         value_or_function: Option<ValueOrFunction<V, F>>,
     ) -> Self {
         if let Some(value_or_function) = value_or_function {
-            Self::AttemptedModification(bucket, value_or_function)
+            Self::AttemptedModification(AttemptedBucket::new(bucket), value_or_function)
         } else {
-            Self::AttemptedInsertion(bucket)
+            Self::AttemptedInsertion(AttemptedBucket::new(bucket))
         }
     }
 
@@ -594,23 +613,23 @@ impl<K, V, F: FnOnce() -> V> InsertOrModifyState<K, V, F> {
         match self {
             InsertOrModifyState::New(k, _) => k,
             InsertOrModifyState::AttemptedInsertion(b)
-            | InsertOrModifyState::AttemptedModification(b, _) => &b.key,
+            | InsertOrModifyState::AttemptedModification(b, _) => &b.0.key,
         }
     }
 
     fn into_insert_bucket(self) -> Owned<Bucket<K, V>> {
         match self {
             InsertOrModifyState::New(k, f) => Owned::new(Bucket::new(k, f())),
-            InsertOrModifyState::AttemptedInsertion(b) => b,
+            InsertOrModifyState::AttemptedInsertion(b) => b.into_owned(),
             InsertOrModifyState::AttemptedModification(mut b, v_or_f) => {
                 unsafe {
                     mem::drop(
-                        mem::replace(&mut b.maybe_value, MaybeUninit::new(v_or_f.into_value()))
+                        mem::replace(&mut b.0.maybe_value, MaybeUninit::new(v_or_f.into_value()))
                             .assume_init(),
                     );
                 };
 
-                b
+                b.into_owned()
             }
         }
     }
@@ -623,19 +642,19 @@ impl<K, V, F: FnOnce() -> V> InsertOrModifyState<K, V, F> {
             ),
             InsertOrModifyState::AttemptedInsertion(mut b) => {
                 let insert_value = unsafe {
-                    mem::replace(&mut b.maybe_value, MaybeUninit::new(value)).assume_init()
+                    mem::replace(&mut b.0.maybe_value, MaybeUninit::new(value)).assume_init()
                 };
 
-                (b, ValueOrFunction::Value(insert_value))
+                (b.into_owned(), ValueOrFunction::Value(insert_value))
             }
             InsertOrModifyState::AttemptedModification(mut b, v_or_f) => {
                 unsafe {
                     mem::drop(
-                        mem::replace(&mut b.maybe_value, MaybeUninit::new(value)).assume_init(),
+                        mem::replace(&mut b.0.maybe_value, MaybeUninit::new(value)).assume_init(),
                     );
                 }
 
-                (b, v_or_f)
+                (b.into_owned(), v_or_f)
             }
         }
     }
@@ -779,10 +798,28 @@ pub(crate) fn is_borrowed<K, V>(bucket_ptr: Shared<'_, Bucket<K, V>>) -> bool {
 mod tests {
     use super::{
         defer_destroy_bucket, defer_destroy_tombstone, hash, is_tombstone, Bucket, BucketArray,
-        InsertOrModifyState, InsertionResult, RelocatedError,
+        InsertOrModifyState, InsertionResult, RelocatedError, ValueOrFunction,
     };
-    use crossbeam_epoch::{Guard, Shared};
-    use std::{collections::hash_map::RandomState, sync::atomic::Ordering};
+    use crossbeam_epoch::{Guard, Owned, Shared};
+    use std::{
+        collections::hash_map::RandomState,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
+
+    struct DropCounter(Arc<AtomicUsize>);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn never_init() -> DropCounter {
+        unreachable!()
+    }
 
     #[test]
     fn get_insert_remove() {
@@ -887,6 +924,49 @@ mod tests {
                 defer_destroy_bucket(guard, this_bucket_ptr);
             }
         }
+    }
+
+    #[test]
+    fn insert_if_not_present_drops_uncommitted_value() {
+        let build_hasher = RandomState::new();
+        let buckets = BucketArray::with_length(0, 16);
+        let guard = unsafe { crossbeam_epoch::unprotected() };
+        let drops = Arc::new(AtomicUsize::new(0));
+        let key = "foo";
+        let hash = hash(&build_hasher, key);
+
+        assert!(matches!(
+            insert(&buckets, guard, key, hash, || DropCounter(Arc::clone(
+                &drops
+            ))),
+            Ok(InsertionResult::Inserted)
+        ));
+
+        let state =
+            InsertOrModifyState::<&str, DropCounter, fn() -> DropCounter>::from_bucket_value(
+                Owned::new(Bucket::new(key, DropCounter(Arc::clone(&drops)))),
+                None,
+            );
+        assert!(matches!(
+            buckets.insert_if_not_present(guard, hash, state),
+            Ok(InsertionResult::AlreadyPresent(_))
+        ));
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+
+        let state =
+            InsertOrModifyState::<&str, DropCounter, fn() -> DropCounter>::from_bucket_value(
+                Owned::new(Bucket::new(key, DropCounter(Arc::clone(&drops)))),
+                Some(ValueOrFunction::Function(never_init)),
+            );
+        drop(state);
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+
+        let bucket = buckets
+            .remove_if(guard, hash, |this_key| *this_key == key, |_, _| true)
+            .ok()
+            .unwrap();
+        unsafe { defer_destroy_tombstone(guard, bucket) };
+        assert_eq!(drops.load(Ordering::Relaxed), 3);
     }
 
     fn insert<'g, K, V, F>(
