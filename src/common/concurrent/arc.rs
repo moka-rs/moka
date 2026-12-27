@@ -166,14 +166,14 @@ impl<T: Default> Default for MiniArc<T> {
 
 impl<T: ?Sized + PartialEq> PartialEq for MiniArc<T> {
     fn eq(&self, other: &MiniArc<T>) -> bool {
-        // TODO: pointer equality is incorrect if `T` is not `Eq`.
-        // See: https://github.com/Manishearth/triomphe/pull/88
-        Self::ptr_eq(self, other) || *(*self) == *(*other)
+        // `PartialEq` may be non-reflexive, so pointer equality cannot be used
+        // as a shortcut here. For example, `NaN != NaN` for `f32`.
+        *(*self) == *(*other)
     }
 
     #[allow(clippy::partialeq_ne_impl)]
     fn ne(&self, other: &MiniArc<T>) -> bool {
-        !Self::ptr_eq(self, other) && *(*self) != *(*other)
+        *(*self) != *(*other)
     }
 }
 
@@ -267,13 +267,11 @@ mod tests {
     }
 
     #[test]
-    fn test_partial_eq_bug() {
+    fn test_partial_eq_nan() {
         let float = f32::NAN;
         assert_ne!(float, float);
         let arc = MiniArc::new(f32::NAN);
-        // TODO: this is a bug.
-        // See: https://github.com/Manishearth/triomphe/pull/88
-        assert_eq!(arc, arc);
+        assert_ne!(arc, arc);
     }
 
     #[allow(dead_code)]
