@@ -1,6 +1,9 @@
 use std::{
     hash::{BuildHasher, Hash},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 use crate::{cht::SegmentedHashMap, common::concurrent::arc::MiniArc};
@@ -9,7 +12,12 @@ use parking_lot::{Mutex, MutexGuard};
 
 const LOCK_MAP_NUM_SEGMENTS: usize = 64;
 
-type LockMap<K, S> = SegmentedHashMap<Arc<K>, MiniArc<Mutex<()>>, S>;
+struct KeyLockState {
+    lock: Mutex<()>,
+    retired: AtomicBool,
+}
+
+type LockMap<K, S> = SegmentedHashMap<Arc<K>, MiniArc<KeyLockState>, S>;
 
 // We need the `where` clause here because of the Drop impl.
 pub(crate) struct KeyLock<'a, K, S>
@@ -20,7 +28,7 @@ where
     map: &'a LockMap<K, S>,
     key: Arc<K>,
     hash: u64,
-    lock: MiniArc<Mutex<()>>,
+    lock: MiniArc<KeyLockState>,
 }
 
 impl<K, S> Drop for KeyLock<'_, K, S>
@@ -33,7 +41,17 @@ where
             self.map.remove_if(
                 self.hash,
                 |k| k == &self.key,
-                |_k, v| MiniArc::count(v) <= 2,
+                |_k, v| {
+                    // Retire before rechecking the count so a lookup that races
+                    // this removal either retries or keeps the lock alive.
+                    v.retired.store(true, Ordering::Release);
+                    if MiniArc::count(v) <= 2 {
+                        true
+                    } else {
+                        v.retired.store(false, Ordering::Release);
+                        false
+                    }
+                },
             );
         }
     }
@@ -44,7 +62,7 @@ where
     K: Eq + Hash,
     S: BuildHasher,
 {
-    fn new(map: &'a LockMap<K, S>, key: &Arc<K>, hash: u64, lock: MiniArc<Mutex<()>>) -> Self {
+    fn new(map: &'a LockMap<K, S>, key: &Arc<K>, hash: u64, lock: MiniArc<KeyLockState>) -> Self {
         Self {
             map,
             key: Arc::clone(key),
@@ -54,7 +72,7 @@ where
     }
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, ()> {
-        self.lock.lock()
+        self.lock.lock.lock()
     }
 }
 
@@ -75,13 +93,18 @@ where
 
     pub(crate) fn key_lock(&self, key: &Arc<K>) -> KeyLock<'_, K, S> {
         let hash = self.locks.hash(key);
-        let kl = MiniArc::new(Mutex::new(()));
-        match self
-            .locks
-            .insert_if_not_present(Arc::clone(key), hash, kl.clone())
-        {
-            None => KeyLock::new(&self.locks, key, hash, kl),
-            Some(existing_kl) => KeyLock::new(&self.locks, key, hash, existing_kl),
+        loop {
+            let kl = MiniArc::new(KeyLockState {
+                lock: Mutex::new(()),
+                retired: AtomicBool::new(false),
+            });
+            let lock = self
+                .locks
+                .insert_if_not_present(Arc::clone(key), hash, kl.clone())
+                .unwrap_or(kl);
+            if !lock.retired.load(Ordering::Acquire) {
+                return KeyLock::new(&self.locks, key, hash, lock);
+            }
         }
     }
 }
