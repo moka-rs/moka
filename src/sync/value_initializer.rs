@@ -78,14 +78,16 @@ where
 
     fn set_waiter_value(mut self, value: WaiterValue<V>) {
         *self.write_lock = value;
-        if let Some(w_key) = self.w_key.take() {
-            self.waiters.remove(self.w_hash, |key| key == &w_key);
-        }
+        self.remove_waiter();
     }
 
-    fn remove_waiter(mut self) {
-        if let Some(w_key) = self.w_key.take() {
-            self.waiters.remove(self.w_hash, |key| key == &w_key);
+    fn remove_waiter(&mut self) {
+        if let Some((key, type_id)) = self.w_key.take() {
+            // We inserted a clone of this Arc. Match by identity so probing
+            // colliding keys never calls user-defined Eq during unwinding.
+            self.waiters.remove(self.w_hash, |(k, id)| {
+                *id == type_id && Arc::ptr_eq(k, &key)
+            });
         }
     }
 }
@@ -97,9 +99,9 @@ where
     S: BuildHasher,
 {
     fn drop(&mut self) {
-        if let Some(w_key) = self.w_key.take() {
+        if self.w_key.is_some() {
             *self.write_lock = WaiterValue::InitClosurePanicked;
-            self.waiters.remove(self.w_hash, |key| key == &w_key);
+            self.remove_waiter();
         }
     }
 }
