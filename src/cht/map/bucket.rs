@@ -1,6 +1,6 @@
 use std::{
     hash::{BuildHasher, Hash},
-    mem::{self, MaybeUninit},
+    mem::{self, ManuallyDrop, MaybeUninit},
     ptr,
     sync::{
         atomic::{self, AtomicUsize, Ordering},
@@ -578,6 +578,22 @@ pub(crate) enum InsertOrModifyState<K, V, F: FnOnce() -> V> {
     AttemptedModification(Owned<Bucket<K, V>>, ValueOrFunction<V, F>),
 }
 
+impl<K, V, F: FnOnce() -> V> Drop for InsertOrModifyState<K, V, F> {
+    fn drop(&mut self) {
+        let bucket = match self {
+            Self::AttemptedInsertion(bucket) | Self::AttemptedModification(bucket, _) => bucket,
+            Self::New(_, _) => return,
+        };
+
+        // `Bucket::maybe_value` is initialized for every attempted state, but
+        // remains a `MaybeUninit` so published buckets can be destroyed after
+        // their value has already been moved out. An attempted CAS owns the
+        // value until it is either reused or committed, so drop it here when
+        // the state is abandoned after a retry or an early return.
+        unsafe { ptr::drop_in_place(bucket.as_mut().maybe_value.as_mut_ptr()) };
+    }
+}
+
 impl<K, V, F: FnOnce() -> V> InsertOrModifyState<K, V, F> {
     fn from_bucket_value(
         bucket: Owned<Bucket<K, V>>,
@@ -599,43 +615,55 @@ impl<K, V, F: FnOnce() -> V> InsertOrModifyState<K, V, F> {
     }
 
     fn into_insert_bucket(self) -> Owned<Bucket<K, V>> {
-        match self {
-            InsertOrModifyState::New(k, f) => Owned::new(Bucket::new(k, f())),
-            InsertOrModifyState::AttemptedInsertion(b) => b,
-            InsertOrModifyState::AttemptedModification(mut b, v_or_f) => {
-                unsafe {
+        let mut this = ManuallyDrop::new(self);
+        unsafe {
+            match &mut *this {
+                InsertOrModifyState::New(k, f) => {
+                    let k = ptr::read(k);
+                    let f = ptr::read(f);
+                    Owned::new(Bucket::new(k, f()))
+                }
+                InsertOrModifyState::AttemptedInsertion(b) => ptr::read(b),
+                InsertOrModifyState::AttemptedModification(b, v_or_f) => {
+                    let mut b = ptr::read(b);
+                    let v_or_f = ptr::read(v_or_f);
+
                     mem::drop(
                         mem::replace(&mut b.maybe_value, MaybeUninit::new(v_or_f.into_value()))
                             .assume_init(),
                     );
-                };
-
-                b
+                    b
+                }
             }
         }
     }
 
     fn into_modify_bucket(self, value: V) -> (Owned<Bucket<K, V>>, ValueOrFunction<V, F>) {
-        match self {
-            InsertOrModifyState::New(k, f) => (
-                Owned::new(Bucket::new(k, value)),
-                ValueOrFunction::Function(f),
-            ),
-            InsertOrModifyState::AttemptedInsertion(mut b) => {
-                let insert_value = unsafe {
-                    mem::replace(&mut b.maybe_value, MaybeUninit::new(value)).assume_init()
-                };
-
-                (b, ValueOrFunction::Value(insert_value))
-            }
-            InsertOrModifyState::AttemptedModification(mut b, v_or_f) => {
-                unsafe {
+        let mut this = ManuallyDrop::new(self);
+        unsafe {
+            match &mut *this {
+                InsertOrModifyState::New(k, f) => {
+                    let k = ptr::read(k);
+                    let f = ptr::read(f);
+                    (
+                        Owned::new(Bucket::new(k, value)),
+                        ValueOrFunction::Function(f),
+                    )
+                }
+                InsertOrModifyState::AttemptedInsertion(b) => {
+                    let mut b = ptr::read(b);
+                    let insert_value =
+                        mem::replace(&mut b.maybe_value, MaybeUninit::new(value)).assume_init();
+                    (b, ValueOrFunction::Value(insert_value))
+                }
+                InsertOrModifyState::AttemptedModification(b, v_or_f) => {
+                    let mut b = ptr::read(b);
+                    let v_or_f = ptr::read(v_or_f);
                     mem::drop(
                         mem::replace(&mut b.maybe_value, MaybeUninit::new(value)).assume_init(),
                     );
+                    (b, v_or_f)
                 }
-
-                (b, v_or_f)
             }
         }
     }
@@ -781,8 +809,32 @@ mod tests {
         defer_destroy_bucket, defer_destroy_tombstone, hash, is_tombstone, Bucket, BucketArray,
         InsertOrModifyState, InsertionResult, RelocatedError,
     };
-    use crossbeam_epoch::{Guard, Shared};
-    use std::{collections::hash_map::RandomState, sync::atomic::Ordering};
+    use crossbeam_epoch::{Guard, Owned, Shared};
+    use std::{
+        collections::hash_map::RandomState,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    #[test]
+    fn abandoned_attempted_state_drops_value() {
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+
+        struct DropValue;
+
+        impl Drop for DropValue {
+            fn drop(&mut self) {
+                DROPS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        DROPS.store(0, Ordering::Relaxed);
+        let bucket = Owned::new(Bucket::new(1_u8, DropValue));
+        let state: InsertOrModifyState<_, _, fn() -> DropValue> =
+            InsertOrModifyState::AttemptedInsertion(bucket);
+
+        drop(state);
+        assert_eq!(DROPS.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn get_insert_remove() {
