@@ -40,6 +40,70 @@ impl<V> fmt::Debug for WaiterValue<V> {
 
 type Waiter<V> = MiniArc<RwLock<WaiterValue<V>>>;
 
+struct WaiterGuard<'a, K, V, S>
+where
+    K: Eq + Hash,
+    V: Clone,
+    S: BuildHasher,
+{
+    w_key: Option<(Arc<K>, TypeId)>,
+    w_hash: u64,
+    waiters: &'a crate::cht::SegmentedHashMap<(Arc<K>, TypeId), Waiter<V>, S>,
+    write_lock: parking_lot::lock_api::RwLockWriteGuard<'a, parking_lot::RawRwLock, WaiterValue<V>>,
+}
+
+impl<'a, K, V, S> WaiterGuard<'a, K, V, S>
+where
+    K: Eq + Hash,
+    V: Clone,
+    S: BuildHasher,
+{
+    fn new(
+        w_key: (Arc<K>, TypeId),
+        w_hash: u64,
+        waiters: &'a crate::cht::SegmentedHashMap<(Arc<K>, TypeId), Waiter<V>, S>,
+        write_lock: parking_lot::lock_api::RwLockWriteGuard<
+            'a,
+            parking_lot::RawRwLock,
+            WaiterValue<V>,
+        >,
+    ) -> Self {
+        Self {
+            w_key: Some(w_key),
+            w_hash,
+            waiters,
+            write_lock,
+        }
+    }
+
+    fn set_waiter_value(mut self, value: WaiterValue<V>) {
+        *self.write_lock = value;
+        if let Some(w_key) = self.w_key.take() {
+            self.waiters.remove(self.w_hash, |key| key == &w_key);
+        }
+    }
+
+    fn remove_waiter(mut self) {
+        if let Some(w_key) = self.w_key.take() {
+            self.waiters.remove(self.w_hash, |key| key == &w_key);
+        }
+    }
+}
+
+impl<K, V, S> Drop for WaiterGuard<'_, K, V, S>
+where
+    K: Eq + Hash,
+    V: Clone,
+    S: BuildHasher,
+{
+    fn drop(&mut self) {
+        if let Some(w_key) = self.w_key.take() {
+            *self.write_lock = WaiterValue::InitClosurePanicked;
+            self.waiters.remove(self.w_hash, |key| key == &w_key);
+        }
+    }
+}
+
 pub(crate) enum InitResult<V, E> {
     Initialized(V),
     ReadExisting(V),
@@ -97,7 +161,7 @@ where
         let (w_key, w_hash) = self.waiter_key_hash(key, type_id);
 
         let waiter = MiniArc::new(RwLock::new(WaiterValue::Computing));
-        let mut lock = waiter.write();
+        let lock = waiter.write();
 
         loop {
             let Some(existing_waiter) = self.try_insert_waiter(w_key.clone(), w_hash, &waiter)
@@ -133,12 +197,13 @@ where
 
         // Our waiter was inserted.
 
+        let waiter_guard = WaiterGuard::new(w_key, w_hash, &self.waiters, lock);
+
         // Check if the value has already been inserted by other thread.
         if let Some(value) = get() {
             // Yes. Set the waiter value, remove our waiter, and return
             // the existing value.
-            *lock = WaiterValue::Ready(Ok(value.clone()));
-            self.remove_waiter(w_key, w_hash);
+            waiter_guard.set_waiter_value(WaiterValue::Ready(Ok(value.clone())));
             return InitResult::ReadExisting(value);
         }
 
@@ -147,27 +212,21 @@ where
         // evaluate the closure again.
         match catch_unwind(AssertUnwindSafe(init)) {
             // Evaluated.
-            Ok(value) => {
-                let init_res = match post_init(value) {
-                    Ok(value) => {
-                        insert(value.clone());
-                        *lock = WaiterValue::Ready(Ok(value.clone()));
-                        InitResult::Initialized(value)
-                    }
-                    Err(e) => {
-                        let err: ErrorObject = Arc::new(e);
-                        *lock = WaiterValue::Ready(Err(Arc::clone(&err)));
-                        InitResult::InitErr(err.downcast().unwrap())
-                    }
-                };
-                self.remove_waiter(w_key, w_hash);
-                init_res
-            }
+            Ok(value) => match post_init(value) {
+                Ok(value) => {
+                    insert(value.clone());
+                    waiter_guard.set_waiter_value(WaiterValue::Ready(Ok(value.clone())));
+                    InitResult::Initialized(value)
+                }
+                Err(e) => {
+                    let err: ErrorObject = Arc::new(e);
+                    waiter_guard.set_waiter_value(WaiterValue::Ready(Err(Arc::clone(&err))));
+                    InitResult::InitErr(err.downcast().unwrap())
+                }
+            },
             // Panicked.
             Err(payload) => {
-                *lock = WaiterValue::InitClosurePanicked;
-                // Remove the waiter so that others can retry.
-                self.remove_waiter(w_key, w_hash);
+                waiter_guard.set_waiter_value(WaiterValue::InitClosurePanicked);
                 resume_unwind(payload);
             }
         }
@@ -197,7 +256,7 @@ where
         let waiter = MiniArc::new(RwLock::new(WaiterValue::Computing));
         // NOTE: We have to acquire a write lock before `try_insert_waiter`,
         // so that any concurrent attempt will get our lock and wait on it.
-        let mut lock = waiter.write();
+        let lock = waiter.write();
 
         loop {
             let Some(existing_waiter) = self.try_insert_waiter(w_key.clone(), w_hash, &waiter)
@@ -224,6 +283,8 @@ where
 
         // Our waiter was inserted.
 
+        let mut waiter_guard = WaiterGuard::new(w_key, w_hash, &self.waiters, lock);
+
         // Get the current value.
         let ignore_if = None as Option<&mut fn(&V) -> bool>;
         let maybe_entry = cache
@@ -241,14 +302,11 @@ where
         let output = match catch_unwind(AssertUnwindSafe(|| f(maybe_entry))) {
             // Evaluated.
             Ok(output) => {
-                *lock = WaiterValue::ReadyNone;
+                *waiter_guard.write_lock = WaiterValue::ReadyNone;
                 output
             }
             // Panicked.
             Err(payload) => {
-                *lock = WaiterValue::InitClosurePanicked;
-                // Remove the waiter so that others can retry.
-                self.remove_waiter(w_key, w_hash);
                 resume_unwind(payload);
             }
         };
@@ -256,7 +314,6 @@ where
         let op = match post_init(output) {
             Ok(op) => op,
             Err(e) => {
-                self.remove_waiter(w_key, w_hash);
                 return Err(e);
             }
         };
@@ -296,7 +353,7 @@ where
                 }
             }
         };
-        self.remove_waiter(w_key, w_hash);
+        waiter_guard.remove_waiter();
         result
 
         // The lock will be unlocked here.
@@ -356,11 +413,6 @@ where
     /// Returns the `type_id` for `try_get_with` method of cache.
     pub(crate) fn type_id_for_try_get_with<E: 'static>() -> TypeId {
         TypeId::of::<E>()
-    }
-
-    #[inline]
-    fn remove_waiter(&self, w_key: (Arc<K>, TypeId), w_hash: u64) {
-        self.waiters.remove(w_hash, |k| k == &w_key);
     }
 
     #[inline]
