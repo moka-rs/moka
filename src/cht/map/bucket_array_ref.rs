@@ -8,6 +8,7 @@ use std::{
 use crossbeam_epoch::{Atomic, CompareExchangeError, Guard, Owned, Shared};
 
 pub(crate) struct BucketArrayRef<'a, K, V, S> {
+    pub(crate) segment_index: usize,
     pub(crate) bucket_array: &'a Atomic<BucketArray<K, V>>,
     pub(crate) build_hasher: &'a S,
     pub(crate) len: &'a AtomicUsize,
@@ -77,6 +78,7 @@ where
         loop {
             loop {
                 let rehash_op = RehashOp::new(
+                    self.segment_index,
                     bucket_array_ref.capacity(),
                     &bucket_array_ref.tombstone_count,
                     self.len,
@@ -144,6 +146,7 @@ where
         loop {
             loop {
                 let rehash_op = RehashOp::new(
+                    self.segment_index,
                     bucket_array_ref.capacity(),
                     &bucket_array_ref.tombstone_count,
                     self.len,
@@ -213,6 +216,7 @@ where
         loop {
             loop {
                 let rehash_op = RehashOp::new(
+                    self.segment_index,
                     bucket_array_ref.capacity(),
                     &bucket_array_ref.tombstone_count,
                     self.len,

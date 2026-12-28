@@ -721,14 +721,34 @@ pub(crate) enum RehashOp {
 }
 
 impl RehashOp {
-    pub(crate) fn new(cap: usize, tombstone_count: &AtomicUsize, len: &AtomicUsize) -> Self {
+    pub(crate) fn new(
+        segment_index: usize,
+        cap: usize,
+        tombstone_count: &AtomicUsize,
+        len: &AtomicUsize,
+    ) -> Self {
         let real_cap = cap as f64 * 2.0;
         let quarter_cap = real_cap / 4.0;
         let tbc = tombstone_count.load(Ordering::Relaxed) as f64;
         let len = len.load(Ordering::Relaxed) as f64;
 
-        if tbc >= 25_000.0 || tbc / real_cap >= 0.1 {
-            if len - tbc < quarter_cap && quarter_cap as usize >= BUCKET_ARRAY_DEFAULT_LENGTH {
+        // Under steady eviction, similarly sized segments reach 10% tombstones
+        // together. Spread large, busy segments across 16 thresholds
+        // from 10% to 12%. Small tables and segments eligible to shrink
+        // keep the 10% cleanup threshold. The absolute cap applies to all.
+        let can_shrink = len <= real_cap * 0.35;
+        let ratio = if real_cap >= 16_384.0 && !can_shrink {
+            0.10 + 0.02 * (segment_index % 16) as f64 / 15.0
+        } else {
+            0.1
+        };
+        if tbc >= 25_000.0 || tbc / real_cap >= ratio {
+            // At any table size, halving above 35% occupancy would
+            // immediately exceed the 70% expansion threshold.
+            if can_shrink
+                && len - tbc < quarter_cap
+                && quarter_cap as usize >= BUCKET_ARRAY_DEFAULT_LENGTH
+            {
                 return Self::Shrink;
             } else {
                 return Self::GcOnly;
@@ -783,6 +803,35 @@ mod tests {
     };
     use crossbeam_epoch::{Guard, Shared};
     use std::{collections::hash_map::RandomState, sync::atomic::Ordering};
+
+    #[test]
+    fn stagger_large_segment_rebuilds() {
+        use super::RehashOp::*;
+        use std::sync::atomic::AtomicUsize;
+
+        let op = |index, buckets: usize, count, live| {
+            super::RehashOp::new(
+                index,
+                buckets / 2,
+                &AtomicUsize::new(count),
+                &AtomicUsize::new(live),
+            )
+        };
+
+        // A one-bucket segment has a reported capacity of zero.
+        assert!(matches!(op(0, 1, 0, 0), Skip));
+        // The same tombstone count triggers cleanup in only some segments.
+        assert!(matches!(op(0, 65536, 6554, 42000), GcOnly));
+        assert!(matches!(op(15, 65536, 6554, 42000), Skip));
+        assert!(matches!(op(15, 65536, 7865, 42000), GcOnly));
+        // Respect the absolute ceiling and the policy for smaller tables.
+        assert!(matches!(op(15, 262144, 25000, 120000), GcOnly));
+        assert!(matches!(op(15, 8192, 820, 5000), GcOnly));
+        // A late cleanup must not shrink into an immediate expansion.
+        assert!(matches!(op(15, 512, 80, 200), GcOnly));
+        assert!(matches!(op(15, 65536, 7865, 23500), GcOnly));
+        assert!(matches!(op(15, 65536, 6554, 20000), Shrink));
+    }
 
     #[test]
     fn get_insert_remove() {
