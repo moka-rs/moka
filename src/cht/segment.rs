@@ -484,6 +484,7 @@ impl<K: Hash + Eq, V, S: BuildHasher> HashMap<K, V, S> {
         } = self.segments[segment];
 
         let bucket_array_ref = BucketArrayRef {
+            segment_index: segment,
             bucket_array,
             build_hasher: &self.build_hasher,
             len,
@@ -584,6 +585,7 @@ impl<K, V, S> HashMap<K, V, S> {
         } = self.segments[index];
 
         BucketArrayRef {
+            segment_index: index,
             bucket_array,
             build_hasher: &self.build_hasher,
             len,
