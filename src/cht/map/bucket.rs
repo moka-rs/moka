@@ -734,8 +734,8 @@ impl RehashOp {
 
         // Under steady eviction, similarly sized segments reach 10% tombstones
         // together. Spread large, busy segments across 16 thresholds
-        // from 10% to 12%. Keep the absolute cap and the original
-        // policy for small tables and segments that could shrink.
+        // from 10% to 12%. Small tables and segments eligible to shrink
+        // keep the 10% cleanup threshold. The absolute cap applies to all.
         let can_shrink = len <= real_cap * 0.35;
         let ratio = if real_cap >= 16_384.0 && !can_shrink {
             0.10 + 0.02 * (segment_index % 16) as f64 / 15.0
@@ -743,8 +743,8 @@ impl RehashOp {
             0.1
         };
         if tbc >= 25_000.0 || tbc / real_cap >= ratio {
-            // Halving a table above 35% occupancy would immediately exceed
-            // the 70% expansion threshold.
+            // At any table size, halving above 35% occupancy would
+            // immediately exceed the 70% expansion threshold.
             if can_shrink
                 && len - tbc < quarter_cap
                 && quarter_cap as usize >= BUCKET_ARRAY_DEFAULT_LENGTH
@@ -828,6 +828,7 @@ mod tests {
         assert!(matches!(op(15, 262144, 25000, 120000), GcOnly));
         assert!(matches!(op(15, 8192, 820, 5000), GcOnly));
         // A late cleanup must not shrink into an immediate expansion.
+        assert!(matches!(op(15, 512, 80, 200), GcOnly));
         assert!(matches!(op(15, 65536, 7865, 23500), GcOnly));
         assert!(matches!(op(15, 65536, 6554, 20000), Shrink));
     }
