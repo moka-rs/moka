@@ -246,3 +246,42 @@ generate_test_try_get_with!(
     test_seg_cache_try_get_with,
     SegmentedCache::<String, u64>::new(100, 4)
 );
+
+#[test]
+fn test_entry_by_ref_or_try_insert_with_hit_has_key() {
+    let key = "key1".to_string();
+
+    let cache: Cache<String, u32> = Cache::new(10);
+    let fresh = cache
+        .entry_by_ref(key.as_str())
+        .or_try_insert_with(|| Ok::<u32, &str>(3))
+        .unwrap();
+    assert!(fresh.is_fresh());
+    assert_eq!(fresh.key(), &key);
+    assert_eq!(fresh.into_value(), 3);
+
+    let hit = cache
+        .entry_by_ref(key.as_str())
+        .or_try_insert_with(|| Ok::<u32, &str>(6))
+        .unwrap();
+    assert!(!hit.is_fresh());
+    assert_eq!(hit.key(), &key);
+    assert_eq!(hit.into_value(), 3);
+
+    let seg_cache: SegmentedCache<String, u32> = SegmentedCache::new(10, 4);
+    let fresh = seg_cache
+        .entry_by_ref(key.as_str())
+        .or_try_insert_with(|| Ok::<u32, &str>(3))
+        .unwrap();
+    assert!(fresh.is_fresh());
+    assert_eq!(fresh.key(), &key);
+    assert_eq!(fresh.into_value(), 3);
+
+    let hit = seg_cache
+        .entry_by_ref(key.as_str())
+        .or_try_insert_with(|| Ok::<u32, &str>(6))
+        .unwrap();
+    assert!(!hit.is_fresh());
+    assert_eq!(hit.key(), &key);
+    assert_eq!(hit.into_value(), 3);
+}
