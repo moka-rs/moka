@@ -1933,7 +1933,10 @@ where
 mod tests {
     use super::Cache;
     use crate::{
-        common::{time::Clock, HousekeeperConfig},
+        common::{
+            time::{Clock, Mock},
+            HousekeeperConfig,
+        },
         notification::RemovalCause,
         policy::{test_utils::ExpiryCallCounters, EvictionPolicy},
         stats::{test_utils::EvictionRecorder, CacheStats, StatsCounter},
@@ -5590,5 +5593,108 @@ mod tests {
 
         assert_eq!(cache.stats(), recorder.snapshot());
         assert_eq!(cache.stats().eviction_count(), 3);
+    }
+
+    #[test]
+    fn stats_counter_gets_evictions_of_entries_expired_by_expiry() {
+        struct TenSeconds;
+
+        impl Expiry<&'static str, u32> for TenSeconds {
+            fn expire_after_create(
+                &self,
+                _key: &&'static str,
+                _value: &u32,
+                _created_at: StdInstant,
+            ) -> Option<Duration> {
+                Some(Duration::from_secs(10))
+            }
+        }
+
+        let recorder = Arc::new(EvictionRecorder::default());
+        let causes = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let causes1 = Arc::clone(&causes);
+        let (clock, mock) = Clock::mock();
+
+        let mut cache = Cache::builder()
+            .weigher(|_k, v: &u32| *v)
+            .expire_after(TenSeconds)
+            .stats_counter(Arc::clone(&recorder))
+            .eviction_listener(move |_k, _v, cause| causes1.lock().push(cause))
+            .clock(clock)
+            .build();
+        cache.reconfigure_for_testing();
+
+        // Make the cache exterior immutable.
+        let cache = cache;
+
+        cache.insert("a", 1);
+        cache.insert("b", 2);
+        cache.insert("c", 3);
+        cache.run_pending_tasks();
+
+        cache.insert("a", 1);
+        cache.invalidate(&"c");
+        cache.run_pending_tasks();
+        assert_eq!(*recorder.evictions.lock(), []);
+        assert_eq!(
+            std::mem::take(&mut *causes.lock()),
+            [RemovalCause::Replaced, RemovalCause::Explicit]
+        );
+
+        mock.increment(Duration::from_secs(11));
+
+        cache.insert("a", 4);
+        cache.invalidate(&"b");
+        cache.run_pending_tasks();
+        assert_eq!(
+            *recorder.evictions.lock(),
+            [(1, RemovalCause::Expired), (2, RemovalCause::Expired)]
+        );
+        assert_eq!(
+            *causes.lock(),
+            [RemovalCause::Expired, RemovalCause::Expired]
+        );
+    }
+
+    #[test]
+    fn stats_counter_ignores_live_entry_that_expires_during_expiry_call() {
+        struct SlowUpdate(Arc<Mock>);
+
+        impl Expiry<&'static str, u32> for SlowUpdate {
+            fn expire_after_update(
+                &self,
+                _key: &&'static str,
+                _value: &u32,
+                _updated_at: StdInstant,
+                duration_until_expiry: Option<Duration>,
+            ) -> Option<Duration> {
+                self.0.increment(Duration::from_secs(2));
+                duration_until_expiry
+            }
+        }
+
+        let recorder = Arc::new(EvictionRecorder::default());
+        let causes = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let causes1 = Arc::clone(&causes);
+        let (clock, mock) = Clock::mock();
+
+        let mut cache = Cache::builder()
+            .time_to_live(Duration::from_secs(10))
+            .expire_after(SlowUpdate(Arc::clone(&mock)))
+            .stats_counter(Arc::clone(&recorder))
+            .eviction_listener(move |_k, _v, cause| causes1.lock().push(cause))
+            .clock(clock)
+            .build();
+        cache.reconfigure_for_testing();
+
+        // Make the cache exterior immutable.
+        let cache = cache;
+
+        cache.insert("a", 1);
+        mock.increment(Duration::from_secs(9));
+        cache.insert("a", 2);
+
+        assert_eq!(*recorder.evictions.lock(), []);
+        assert_eq!(*causes.lock(), [RemovalCause::Replaced]);
     }
 }

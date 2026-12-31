@@ -604,6 +604,10 @@ where
         old_info: OldEntryInfo<K, V>,
         upd_op: WriteOp<K, V>,
     ) -> (WriteOp<K, V>, Instant) {
+        // Do this before calling `expiry`, which can take a while and changes the
+        // expiration time that the old entry shares with the new one.
+        let cause = self.inner.removal_cause_on_upsert(&old_info, ts);
+
         if let (Some(expiry), WriteOp::Upsert { value_entry, .. }) =
             (&self.inner.expiration_policy.expiry(), &upd_op)
         {
@@ -633,19 +637,10 @@ where
         }
 
         if let WriteOp::Upsert { old_weight, .. } = &upd_op {
-            self.inner.record_eviction_on_upsert(
-                *old_weight,
-                old_info.last_accessed,
-                old_info.last_modified,
-            );
+            self.inner.record_eviction(*old_weight, cause);
         }
         if self.is_removal_notifier_enabled() {
-            self.inner.notify_upsert(
-                key,
-                &old_info.entry,
-                old_info.last_accessed,
-                old_info.last_modified,
-            );
+            self.inner.notify_upsert(key, &old_info.entry, cause);
         }
         crossbeam_epoch::pin().flush();
         (upd_op, ts)
@@ -1050,25 +1045,24 @@ impl<K, V, S> Inner<K, V, S> {
     }
 
     /// Returns why the old value of an entry is going away when the entry is
-    /// updated.
-    fn removal_cause_on_upsert(
-        &self,
-        last_accessed: Option<Instant>,
-        last_modified: Option<Instant>,
-    ) -> RemovalCause {
-        let now = self.current_time();
+    /// updated at `ts`.
+    fn removal_cause_on_upsert(&self, old_info: &OldEntryInfo<K, V>, ts: Instant) -> RemovalCause {
         let exp = &self.expiration_policy;
 
         let mut cause = RemovalCause::Replaced;
 
-        if let Some(last_accessed) = last_accessed {
-            if is_expired_by_tti(&exp.time_to_idle(), last_accessed, now) {
+        if is_expired_by_per_entry_ttl(old_info.entry.entry_info(), ts) {
+            cause = RemovalCause::Expired;
+        }
+
+        if let Some(last_accessed) = old_info.last_accessed {
+            if is_expired_by_tti(&exp.time_to_idle(), last_accessed, ts) {
                 cause = RemovalCause::Expired;
             }
         }
 
-        if let Some(last_modified) = last_modified {
-            if is_expired_by_ttl(&exp.time_to_live(), last_modified, now) {
+        if let Some(last_modified) = old_info.last_modified {
+            if is_expired_by_ttl(&exp.time_to_live(), last_modified, ts) {
                 cause = RemovalCause::Expired;
             } else if is_invalid_entry(&self.valid_after(), last_modified) {
                 cause = RemovalCause::Explicit;
@@ -1085,6 +1079,10 @@ impl<K, V, S> Inner<K, V, S> {
 
         let mut cause = RemovalCause::Explicit;
 
+        if is_expired_by_per_entry_ttl(entry.entry_info(), now) {
+            cause = RemovalCause::Expired;
+        }
+
         if let Some(last_accessed) = entry.last_accessed() {
             if is_expired_by_tti(&exp.time_to_idle(), last_accessed, now) {
                 cause = RemovalCause::Expired;
@@ -1100,28 +1098,20 @@ impl<K, V, S> Inner<K, V, S> {
         cause
     }
 
-    /// Records an eviction if the entry being updated had already expired.
-    fn record_eviction_on_upsert(
-        &self,
-        old_weight: u32,
-        last_accessed: Option<Instant>,
-        last_modified: Option<Instant>,
-    ) {
+    /// Records an eviction if `cause` is one.
+    fn record_eviction(&self, weight: u32, cause: RemovalCause) {
         if let Some(stats_counter) = &self.stats_counter {
-            let cause = self.removal_cause_on_upsert(last_accessed, last_modified);
             if cause.was_evicted() {
-                stats_counter.record_eviction(old_weight, cause);
+                stats_counter.record_eviction(weight, cause);
             }
         }
     }
 
     /// Records an eviction if the entry being invalidated had already expired.
     fn record_eviction_on_invalidate(&self, entry: &MiniArc<ValueEntry<K, V>>) {
-        if let Some(stats_counter) = &self.stats_counter {
+        if self.stats_counter.is_some() {
             let cause = self.removal_cause_on_invalidate(entry);
-            if cause.was_evicted() {
-                stats_counter.record_eviction(entry.policy_weight(), cause);
-            }
+            self.record_eviction(entry.policy_weight(), cause);
         }
     }
 }
@@ -2578,14 +2568,7 @@ where
     }
 
     #[inline]
-    fn notify_upsert(
-        &self,
-        key: Arc<K>,
-        entry: &MiniArc<ValueEntry<K, V>>,
-        last_accessed: Option<Instant>,
-        last_modified: Option<Instant>,
-    ) {
-        let cause = self.removal_cause_on_upsert(last_accessed, last_modified);
+    fn notify_upsert(&self, key: Arc<K>, entry: &MiniArc<ValueEntry<K, V>>, cause: RemovalCause) {
         self.notify_single_removal(key, entry, cause);
     }
 
